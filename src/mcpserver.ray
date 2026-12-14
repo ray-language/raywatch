@@ -1,0 +1,112 @@
+// raywatch over MCP (`raywatch mcp`): an assistant or an agent asks a running raywatch what is
+// up, what is down since when, and what changed in a window. Read-only, through its HTTP API;
+// the answers are text made for a model to read.
+import std/json;
+import std/time;
+import std/url;
+import net/http;
+import mcp/serve;
+from std/json import Json;
+from mcp/serve import Provider;
+
+pub const VERSION: string = "0.1.0";
+
+const INSTRUCTIONS: string = `raywatch probes services on a schedule (http, tcp, tls, redis, dns) and keeps every result. check_status says how each check is now and since when; check_history says what happened in a window: samples, failures, uptime, the slowest answer and every change of state, which is the outline of an incident.`;
+
+const HISTORY_SCHEMA: string = `{"type":"object","properties":{
+"name":{"type":"string","description":"One check; default all"},
+"since":{"type":"string","description":"How far back: 15m, 6h, 2d. Default 1h"},
+"from":{"type":"string","description":"Start, RFC 3339 or epoch ms (instead of since)"},
+"to":{"type":"string","description":"End, RFC 3339 or epoch ms (default now)"}}}`;
+
+pub struct Api {
+    base: string,
+}
+
+fn get(a: Api, path: string) -> Result<Json, string> {
+    let r = http.request_bytes("GET", a.base + path, bytes_of([]), Map.new(), 15000)?;
+    let j = json.parse(from_utf8(r.body).unwrap_or(""))
+        .map_err(fn(e: string) -> string { "raywatch answered ${r.status} without JSON" })?;
+    if (r.status != 200) {
+        return Result.Err("raywatch: ${r.status} ${json.get_string(j, "error").unwrap_or("")}");
+    }
+    Result.Ok(j)
+}
+
+fn iso(ms: int) -> string {
+    time.to_iso8601(time.from_epoch_millis(ms))
+}
+
+fn state(ok: bool) -> string {
+    if (ok) { "UP" } else { "DOWN" }
+}
+
+pub fn status(a: Api) -> Result<string, string> {
+    let checks = json.as_array(get(a, "/api/status")?).unwrap_or([]);
+    if (checks.len() == 0) {
+        return Result.Ok("No checks have reported yet.");
+    }
+    var out: [string] = [];
+    for c in checks {
+        let ok = json.get_bool(c, "ok").unwrap_or(false);
+        out.push(
+            "${json.get_string(c, "name").unwrap_or("?")} ${state(ok)} since ${iso(json.get_int(c, "since_ms").unwrap_or(0))}, ${json.get_int(c, "latency_ms").unwrap_or(0)} ms, uptime ${json.get_float(c, "uptime_pct").unwrap_or(0.0)}% since start: ${json.get_string(c, "detail").unwrap_or("")}"
+        );
+    }
+    Result.Ok(join(out.sort(), "\n"))
+}
+
+fn text(args: Json, key: string) -> string {
+    json.get_string(args, key).unwrap_or("")
+}
+
+pub fn history(a: Api, args: Json) -> Result<string, string> {
+    var q: [string] = [];
+    for k in ["name", "since", "from", "to"] {
+        if (text(args, k) != "") {
+            q.push("${k}=${url.url_encode(text(args, k))}");
+        }
+    }
+    let j = get(a, "/api/history?${join(q, "&")}")?;
+    let checks = json.get_array(j, "checks").unwrap_or([]);
+    let span = "${iso(json.get_int(j, "from_ms").unwrap_or(0))} to ${iso(json.get_int(j, "to_ms").unwrap_or(0))}";
+    if (checks.len() == 0) {
+        return Result.Ok("No results from ${span}.");
+    }
+    var out: [string] = ["From ${span}:"];
+    for c in checks {
+        out.push(
+            "${json.get_string(c, "name").unwrap_or("?")}: ${json.get_int(c, "samples").unwrap_or(0)} samples, ${json.get_int(c, "failures").unwrap_or(0)} failed, uptime ${json.get_float(c, "uptime_pct").unwrap_or(0.0)}%, slowest ${json.get_int(c, "max_latency_ms").unwrap_or(0)} ms"
+        );
+        for ch in json.get_array(c, "changes").unwrap_or([]) {
+            out.push(
+                "  ${iso(json.get_int(ch, "ts_ms").unwrap_or(0))} ${state(json.get_bool(ch, "ok").unwrap_or(false))} (${json.get_int(ch, "latency_ms").unwrap_or(0)} ms): ${json.get_string(ch, "detail").unwrap_or("")}"
+            );
+        }
+        let dropped = json.get_int(c, "changes_dropped").unwrap_or(0);
+        if (dropped > 0) {
+            out.push("  … and ${dropped} more changes (narrow the window)");
+        }
+    }
+    Result.Ok(join(out, "\n"))
+}
+
+pub fn build(a: Api) -> Provider {
+    var p = serve.provider("raywatch", VERSION);
+    p.instructions = INSTRUCTIONS;
+    serve.read_only_tool(
+        p,
+        "check_status",
+        "Every check as it is now: UP or DOWN, since when, its last latency and detail, and its uptime since raywatch started.",
+        "",
+        fn(args: Json) -> Result<string, string> { status(a) }
+    );
+    serve.read_only_tool(
+        p,
+        "check_history",
+        "What happened to the checks in a window: samples, failures, uptime, slowest answer, and each change of state with its time and detail (the first line is the state at the start of the window).",
+        HISTORY_SCHEMA,
+        fn(args: Json) -> Result<string, string> { history(a, args) }
+    );
+    p
+}

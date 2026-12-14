@@ -13,6 +13,24 @@ $ curl -N localhost:8090/events        # SSE: un evento JSON por muestra
 data: {"detail":"connected","latency_ms":1,"name":"ssh","ok":true,…}
 ```
 
+## MCP e historia
+
+`GET /api/history?name=&since=1h` (o `from` y `to`, en ms o RFC 3339) resume una ventana desde
+SQLite: muestras, fallos, uptime, la respuesta más lenta y **cada cambio de estado** de cada check
+(el primero es el estado al empezar la ventana), que es el esqueleto de un incidente.
+
+`raywatch mcp [--api http://127.0.0.1:8090]` es un servidor [MCP](https://modelcontextprotocol.io)
+por stdio sobre ese API, de solo lectura, que contesta texto para un modelo:
+
+| Herramienta | Qué hace |
+|---|---|
+| `check_status` | cada check ahora: UP o DOWN, desde cuándo, latencia, detalle, uptime |
+| `check_history` | lo de `/api/history`, con los cambios de estado en orden |
+
+```sh
+claude mcp add raywatch -- /ruta/a/raywatch mcp --api http://127.0.0.1:8090
+```
+
 ## Config (tablas con nombre o `[[check]]`, como raygate)
 
 Cada check es una tabla con nombre (`[check.web]`) o una entrada de un array de
@@ -67,7 +85,8 @@ target = "example.com@8.8.8.8:53"
 | Dashboard SSE en vivo + `/api/status` JSON | ✅ |
 | Webhook JSON en cambios de estado | ✅ |
 | Binario nativo (SSE y SQLite incluidos) | ✅ |
-| Tests (E2E completo con webhook sink, config, recorder) | ✅ 3 |
+| Tests (E2E completo con webhook sink, config, recorder, MCP sobre el API) | ✅ 5, VM y nativo (raylang 1.27.134) |
+| `/api/history` y `raywatch mcp` | ✅ |
 | Días-para-expirar del certificado TLS | ✅ (raylang M124: `tls_peer_cert`) |
 | Gráficas de latencia histórica, agrupación, silencios | 📋 v2 |
 

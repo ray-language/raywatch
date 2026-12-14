@@ -18,6 +18,8 @@ pub enum Rec {
     Report(Sample),
     Sse(Channel<bytes>),
     Snapshot(Channel<string>),
+    /// The history of a window: check name ("" = all), [from, to) in epoch ms, the JSON reply.
+    History(string, int, int, Channel<string>),
 }
 
 struct State {
@@ -36,11 +38,101 @@ pub fn start(cfg: config.Config) -> Result<Channel<Rec>, string> {
         "CREATE TABLE IF NOT EXISTS results (name TEXT, ts INTEGER, ok INTEGER, latency INTEGER, detail TEXT)",
         []
     )?;
+    sqlite.exec(conn, "CREATE INDEX IF NOT EXISTS results_ts ON results (ts)", [])?;
     let ch: Channel<Rec> = Channel.bounded(256);
     spawn(fn() {
         actor_loop(ch, conn, cfg);
     });
     Result.Ok(ch)
+}
+
+/// The most state changes per check that a history gives back.
+pub const MAX_TRANSITIONS: int = 200;
+
+fn obj(pairs: [(string, Json)]) -> Json {
+    var m: Map<string, Json> = Map.new();
+    for (k, v) in pairs {
+        m.insert(k, v);
+    }
+    Json.JObject(m)
+}
+
+fn num(n: int) -> Json {
+    Json.JNum(n as float)
+}
+
+/// What happened to each check in [from, to): samples, failures, uptime, the slowest answer,
+/// and its state changes (the first sample of the window counts as one, so the state at the
+/// start is known), oldest first.
+pub fn history(conn: sqlite.Conn, name: string, from: int, to: int) -> Result<Json, string> {
+    let rows = if (name == "") {
+        sqlite.query(
+            conn,
+            "SELECT name, ts, ok, latency, detail FROM results WHERE ts >= ?1 AND ts < ?2 ORDER BY name, ts, rowid",
+            [to_string(from), to_string(to)]
+        )?
+    } else {
+        sqlite.query(
+            conn,
+            "SELECT name, ts, ok, latency, detail FROM results WHERE ts >= ?1 AND ts < ?2 AND name = ?3 ORDER BY ts, rowid",
+            [to_string(from), to_string(to), name]
+        )?
+    };
+    var checks: [Json] = [];
+    var i = 0;
+    while (i < rows.len()) {
+        let current = rows[i][0];
+        var samples = 0;
+        var failures = 0;
+        var slowest = 0;
+        var last_ok = "";
+        var changes: [Json] = [];
+        var dropped = 0;
+        while (i < rows.len() && rows[i][0] == current) {
+            let r = rows[i];
+            let latency = parse_int(r[3]).unwrap_or(0);
+            samples = samples + 1;
+            if (r[2] != "1") {
+                failures = failures + 1;
+            }
+            if (latency > slowest) {
+                slowest = latency;
+            }
+            if (r[2] != last_ok) {
+                if (changes.len() < MAX_TRANSITIONS) {
+                    changes.push(
+                        obj(
+                            [
+                                ("ts_ms", num(parse_int(r[1]).unwrap_or(0))),
+                                ("ok", Json.JBool(r[2] == "1")),
+                                ("latency_ms", num(latency)),
+                                ("detail", Json.JStr(r[4]))
+                            ]
+                        )
+                    );
+                } else {
+                    dropped = dropped + 1;
+                }
+                last_ok = r[2];
+            }
+            i = i + 1;
+        }
+        let uptime = (samples - failures) * 10000 / samples;
+        checks.push(
+            obj(
+                [
+                    ("name", Json.JStr(current)),
+                    ("samples", num(samples)),
+                    ("failures", num(failures)),
+                    ("uptime_pct", Json.JNum(uptime as float / 100.0)),
+                    ("max_latency_ms", num(slowest)),
+                    ("changes", Json.JArray(changes)),
+                    ("changes_dropped", num(dropped))
+                ]
+            )
+        );
+    }
+    Result.Ok(obj([("from_ms", num(from)), ("to_ms", num(to)), ("checks", Json.JArray(checks))]))
 }
 
 fn sample_json(s: Sample, st: State) -> Json {
@@ -167,6 +259,13 @@ fn actor_loop(ch: Channel<Rec>, conn: sqlite.Conn, cfg: config.Config) {
                             }
                         }
                         send(reply, json.stringify(Json.JArray(arr)));
+                    },
+                    Rec.History(name, from, to, reply) => {
+                        let body = match (history(conn, name, from, to)) {
+                            Result.Ok(j) => json.stringify(j),
+                            Result.Err(e) => json.stringify(obj([("error", Json.JStr(e))])),
+                        };
+                        send(reply, body);
                     },
                 }
             },
