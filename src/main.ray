@@ -87,9 +87,14 @@ fn main() -> int {
                             + to_string(cfg.port)
                             + "/"
                     );
-                    match (webserver.serve_graceful(cfg.bind, cfg.port, 2000, fn(req: webserver.Request) -> webserver.Response {
-                        web.handle(rec, req)
-                    })) {
+                    match (webserver.serve_graceful(
+                        cfg.bind,
+                        cfg.port,
+                        2000,
+                        fn(req: webserver.Request) -> webserver.Response {
+                            web.handle(rec, req)
+                        }
+                    )) {
                         Result.Ok(n) => 0,
                         Result.Err(e) => {
                             eprint("raywatch: " + e);
