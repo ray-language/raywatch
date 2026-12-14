@@ -1,0 +1,106 @@
+// raywatch over MCP: a recorder with a short outage, the API on an ephemeral port, and the MCP
+// provider reading it as a client would (JSON-RPC lines in, lines out).
+import std/fs;
+import std/json;
+import std/net;
+import net/webserver;
+import mcp/serve;
+import config;
+import recorder;
+import web;
+import mcpserver;
+
+fn rpc(id: int, method: string, params: string) -> string {
+    `{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params}}`
+}
+
+fn call(p: serve.Provider, tool: string, args: string) -> (string, bool) {
+    let line = serve.handle(p, rpc(1, "tools/call", `{"name":"${tool}","arguments":${args}}`))
+        .unwrap();
+    let r = json.member(json.parse(line).unwrap(), "result").unwrap();
+    let content = json.get_array(r, "content").unwrap();
+    (json.get_string(content[0], "text").unwrap(), json.get_bool(r, "isError").unwrap_or(false))
+}
+
+fn report(rec: Channel<recorder.Rec>, name: string, ok: bool, latency: int, detail: string) {
+    send(
+        rec,
+        recorder.Rec.Report(
+            recorder.Sample { name: name, ok: ok, latency_ms: latency, detail: detail }
+        )
+    );
+}
+
+@test
+fn windows_and_durations() {
+    assert_eq(web.duration_ms("15m"), Option.Some(900000));
+    assert_eq(web.duration_ms("2d"), Option.Some(172800000));
+    assert_eq(web.duration_ms("5"), Option.None);
+    assert_eq(web.duration_ms("5w"), Option.None);
+    let q: Map<string, string> = Map.new();
+    assert_eq(web.window(q, 10000000).unwrap(), (6400000, 10000001));
+    q.insert("from", "1970-01-01T00:00:01Z");
+    q.insert("to", "5000");
+    assert_eq(web.window(q, 10000000).unwrap(), (1000, 5000));
+    q.insert("from", "yesterday");
+    assert(web.window(q, 0).is_err());
+}
+
+@test
+fn an_agent_reads_status_and_history() {
+    let dir = fs.make_temp_dir("raywatch-mcp").unwrap();
+    let cfg = config.parse_config(`
+[server]
+db = "${dir}/raywatch.db"
+
+[check.api]
+type = "tcp"
+target = "127.0.0.1:1"
+`).unwrap();
+    let rec = recorder.start(cfg).unwrap();
+    report(rec, "api", true, 12, "connected");
+    report(rec, "api", true, 15, "connected");
+    report(rec, "api", false, 1000, "connection refused");
+    report(rec, "api", false, 1000, "connection refused");
+    report(rec, "api", true, 30, "connected");
+    report(rec, "db", true, 3, "PONG");
+    let listener = net.tcp_listen("127.0.0.1", 0).unwrap();
+    let port = net.local_port(listener);
+    spawn(fn() {
+        let _ = webserver.serve_on(listener, fn(req: webserver.Request) -> webserver.Response {
+            web.handle(rec, req)
+        });
+    });
+    let p = mcpserver.build(mcpserver.Api { base: "http://127.0.0.1:${port}" });
+    let list = serve.handle(p, rpc(2, "tools/list", "{}")).unwrap();
+    assert(list.contains(`"name":"check_status"`));
+    assert(list.contains(`"name":"check_history"`));
+    assert(list.contains(`"readOnlyHint":true`));
+
+    let (now, failed) = call(p, "check_status", "{}");
+    assert(!failed);
+    let lines = now.split("\n");
+    assert_eq(lines.len(), 2);
+    assert(lines[0].starts_with("api UP since "));
+    assert(lines[0].contains("30 ms, uptime 60% since start: connected"));
+    assert(lines[1].starts_with("db UP"));
+
+    let (hist, _) = call(p, "check_history", `{"name":"api","since":"10m"}`);
+    let h = hist.split("\n");
+    assert(h[0].starts_with("From "));
+    assert_eq(h[1], "api: 5 samples, 2 failed, uptime 60%, slowest 1000 ms");
+    // The state at the start, the outage, the recovery: three changes, not five samples.
+    assert_eq(h.len(), 5);
+    assert(h[2].ends_with(" UP (12 ms): connected"));
+    assert(h[3].ends_with(" DOWN (1000 ms): connection refused"));
+    assert(h[4].ends_with(" UP (30 ms): connected"));
+
+    let (all, _) = call(p, "check_history", "{}");
+    assert(all.contains("\ndb: 1 samples"));
+    let (empty, _) = call(p, "check_history", `{"from":"0","to":"1"}`);
+    assert(empty.starts_with("No results from 1970-01-01"));
+    let (bad, bad_failed) = call(p, "check_history", `{"since":"forever"}`);
+    assert(bad_failed);
+    assert(bad.contains("bad since"));
+    fs.remove_all(dir);
+}

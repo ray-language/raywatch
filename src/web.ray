@@ -1,4 +1,5 @@
 // raywatch — the dashboard: one HTML page, an SSE stream, a JSON snapshot.
+import std/time;
 import net/webserver;
 import recorder;
 
@@ -44,6 +45,44 @@ const PAGE: string = `<!doctype html>
 </script>
 `;
 
+/// A duration like 30s, 15m, 6h or 2d, in ms.
+pub fn duration_ms(s: string) -> Option<int> {
+    if (s.len() < 2) {
+        return Option.None;
+    }
+    let n = parse_int(s.substring(0, s.len() - 1))?;
+    let unit = match (s.substring(s.len() - 1, s.len())) {
+        "s" => 1000,
+        "m" => 60000,
+        "h" => 3600000,
+        "d" => 86400000,
+        _ => return Option.None,
+    };
+    if (n < 0) { Option.None } else { Option.Some(n * unit) }
+}
+
+fn instant(s: string) -> Option<int> {
+    match (parse_int(s)) {
+        Option.Some(n) => Option.Some(n),
+        Option.None => time.parse_iso8601_millis(s).ok(),
+    }
+}
+
+/// The [from, to) of a history request: `since` (default 1h), or `from` and `to`.
+pub fn window(q: Map<string, string>, now: int) -> Result<(int, int), string> {
+    if (q.contains_key("from")) {
+        let from = instant(q.get_or("from", "")).ok_or("bad from (epoch ms or RFC 3339)")?;
+        let to = if (q.contains_key("to")) {
+            instant(q.get_or("to", "")).ok_or("bad to (epoch ms or RFC 3339)")?
+        } else {
+            now + 1
+        };
+        return Result.Ok((from, to));
+    }
+    let since = duration_ms(q.get_or("since", "1h")).ok_or("bad since (like 15m, 6h, 2d)")?;
+    Result.Ok((now - since, now + 1))
+}
+
 pub fn handle(rec: Channel<recorder.Rec>, req: webserver.Request) -> webserver.Response {
     if (req.path == "/") {
         webserver.html_response(200, PAGE)
@@ -62,6 +101,19 @@ pub fn handle(rec: Channel<recorder.Rec>, req: webserver.Request) -> webserver.R
             Option.None => "[]",
         };
         webserver.json_response(body)
+    } else if (req.path == "/api/history") {
+        let q = webserver.query_params(req);
+        let (from, to) = match (window(q, time.now())) {
+            Result.Ok(w) => w,
+            Result.Err(e) => {
+                var r = webserver.json_response(`{"error":"${e}"}`);
+                r.status = 400;
+                return r;
+            },
+        };
+        let reply: Channel<string> = Channel.bounded(1);
+        send(rec, recorder.Rec.History(q.get_or("name", ""), from, to, reply));
+        webserver.json_response(recv(reply).unwrap_or(`{"checks":[]}`))
     } else {
         webserver.not_found()
     }
